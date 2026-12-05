@@ -513,6 +513,9 @@ tr.grp td { background: #f3f2f1; color: #00263b; font-weight: 700; font-size: 12
 .sc-row b { min-width: 0; overflow-wrap: anywhere; text-align: right; margin-left: auto; }
 .sc-stamp { margin: 6px 8px; border: 2px solid #e00; color: #e00; display: inline-flex; flex-direction: column; align-items: center; padding: 3px 10px; font-size: 12px; }
 
+.qz-prog { margin: 6px 0 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.qz-prog .btn { min-height: 32px; }
+
 </style>
 </head>
 <body>
@@ -2430,29 +2433,55 @@ tr.grp td { background: #f3f2f1; color: #00263b; font-weight: 700; font-size: 12
   Q.same = function (s) { return U.norm(s).replace(/-/g, ''); };
   Q.allTopics = function () { return Object.keys(Co.topics); };
 
-  /* ---------- adaptieve selectie (Leitner-achtig) ---------- */
+  /* ---------- selectie: wat goed is komt niet terug, wat fout is komt wel terug ---------- */
+  var HIST = 16;   // beheersing = aandeel goed in de laatste 16 antwoorden van een thema
+  var MINN = 8;    // minstens gedeeld door 8 (een ronde), zodat één goed antwoord niet meteen 100% geeft
+  function topicOf(id, topic) { return topic || (/^[A-F]\./.test(id) ? id.charAt(0) : null); }
+  /* soort vraag: dezelfde opzet met een ander nummer, bijvoorbeeld A.geb.<nummer> */
+  function family(it) { var p = String(it.id).split('.'); return p.length > 2 ? p.slice(0, 2).join('.') : String(it.id); }
   Q.box = function (id) { var p = App.Store.prog(); return (p.items[id] && p.items[id].box) || 0; };
+  /* nieuw = nog niet gehad, goed = laatste antwoord was goed, fout = laatste antwoord was fout */
+  Q.state = function (it) { var r = App.Store.prog().items[it.id]; return !r ? 'nieuw' : (r.box > 0 ? 'goed' : 'fout'); };
+  Q.remaining = function (m) { return Q.bank(m).filter(function (it) { return Q.state(it) !== 'goed'; }).length; };
+  Q.progress = function (m) { var t = Q.bank(m).length; return { done: t - Q.remaining(m), total: t }; };
   Q.mastery = function (m) {
-    var L = Q.bank(m), p = App.Store.prog(), sum = 0;
-    L.forEach(function (it) { sum += (p.items[it.id] && p.items[it.id].box) || 0; });
-    return L.length ? sum / (3 * L.length) : 0;
+    var p = App.Store.prog(), H = p.hist || {}, sum = 0, cnt = 0, keys = m === '*' ? Object.keys(H) : [m];
+    keys.forEach(function (k) { (H[k] || []).forEach(function (x) { sum += x; cnt++; }); });
+    if (!cnt && m !== '*') {   /* voortgang uit een eerdere versie: schat uit de vragen die je al had */
+      var L = Q.bank(m), seen = L.filter(function (it) { return !!p.items[it.id]; }).length;
+      return seen ? Math.min(1, L.filter(function (it) { return Q.state(it) === 'goed'; }).length / Math.max(MINN, seen)) : 0;
+    }
+    return cnt ? Math.min(1, sum / Math.max(MINN, cnt)) : 0;
   };
-  Q.record = function (id, ok) {
-    var p = App.Store.prog(), r = p.items[id] || (p.items[id] = { box: 0, seen: 0, ok: 0, last: 0 });
+  Q.record = function (id, ok, topic, herhaling) {
+    var p = App.Store.prog(), r = p.items[id] || (p.items[id] = { box: 0, seen: 0, ok: 0, last: 0 }), t = topicOf(id, topic);
     r.seen++; r.last = Date.now(); if (ok) { r.ok++; r.box = Math.min(3, r.box + 1); } else r.box = 0;
+    if (t && !herhaling && Co.topics[t]) { p.hist = p.hist || {}; var a = p.hist[t] = p.hist[t] || []; a.push(ok ? 1 : 0); while (a.length > HIST) a.shift(); }
     App.Store.saveProg();
   };
+  /* opnieuw beginnen met een thema (of met alles): vragen en beheersing weer op nul */
+  Q.reset = function (m) {
+    var p = App.Store.prog();
+    (m === '*' ? Q.allTopics() : [m]).forEach(function (k) { Q.bank(k).forEach(function (it) { delete p.items[it.id]; }); if (p.hist) delete p.hist[k]; });
+    App.Store.saveProg();
+  };
+  /* Een goed beantwoorde vraag komt niet terug zolang er andere vragen over zijn.
+     Fout beantwoorde vragen komen wel terug (hooguit de helft van een ronde), de rest is nieuw.
+     Van dezelfde soort vraag komen er hooguit twee in een ronde, zolang er genoeg verschillende zijn. */
   Q.pick = function (m, n) {
-    var L = Q.bank(m).slice(), p = App.Store.prog(), out = [], now = Date.now();
-    while (out.length < n && L.length) {
-      var w = L.map(function (it) {
-        var r = p.items[it.id], b = r ? r.box : 0, age = r ? Math.min(3, (now - r.last) / 864e5) : 3;
-        return Math.pow(4 - b, 2) * (r ? 1 : 1.5) + age;
-      }), tot = w.reduce(function (a, b) { return a + b; }, 0), x = Math.random() * tot, i = 0;
-      while (i < w.length - 1 && x > w[i]) { x -= w[i]; i++; }
-      out.push(L.splice(i, 1)[0]);
+    var fout = [], nieuw = [], out = [], used = {}, cnt = {};
+    Q.bank(m).forEach(function (it) { var s = Q.state(it); if (s === 'fout') fout.push(it); else if (s === 'nieuw') nieuw.push(it); });
+    fout = U.shuffle(fout); nieuw = U.shuffle(nieuw);
+    function take(list, max, cap) {
+      for (var i = 0; i < list.length && max > 0 && out.length < n; i++) {
+        var it = list[i], f = family(it);
+        if (used[it.id] || (cap && (cnt[f] || 0) >= cap)) continue;
+        out.push(it); used[it.id] = 1; cnt[f] = (cnt[f] || 0) + 1; max--;
+      }
     }
-    return out;
+    take(fout, Math.ceil(n / 2), 2); take(nieuw, n, 2); take(fout, n, 2);
+    take(nieuw, n, 0); take(fout, n, 0);
+    return U.shuffle(out);
   };
 
   /* ---------- weergave van één vraag ---------- */
@@ -2468,7 +2497,7 @@ tr.grp td { background: #f3f2f1; color: #00263b; font-weight: 700; font-size: 12
     box.appendChild(body); box.appendChild(fb);
     function finish(ok, text) {
       if (answered) return; answered = true;
-      Q.record(it.id, ok);
+      Q.record(it.id, ok, it.topic, opts.repeat);
       fb.className = 'qz-fb ' + (ok ? 'ok' : 'no'); fb.style.display = 'block';
       U.clear(fb);
       fb.appendChild(h('div', { class: 'qz-fh' }, ic(ok ? 'check' : 'close', 14), ok ? ' Juist' : ' Niet juist'));
@@ -2516,9 +2545,18 @@ tr.grp td { background: #f3f2f1; color: #00263b; font-weight: 700; font-size: 12
   };
 
   /* ---------- een ronde in een module ---------- */
+  function allesGoed(host, m, opts) {
+    U.clear(host);
+    host.appendChild(h('div', { class: 'qz-end' },
+      h('div', { class: 'qz-score' }, 'Alle vragen goed beantwoord'),
+      h('div', { class: 'qz-sub' }, m === '*' ? 'Je hebt alle vragen van alle thema\'s goed beantwoord.' : 'Je hebt alle ' + Q.bank(m).length + ' vragen van dit thema goed beantwoord.'),
+      h('div', { class: 'qz-sub' }, 'Wil je nog eens oefenen? Dan beginnen alle vragen weer opnieuw.'),
+      h('div', { class: 'qz-act' }, h('button', { type: 'button', class: 'btn pri', onclick: function () { Q.reset(m); Q.run(host, m, opts); } }, 'Opnieuw oefenen'), opts.onBack ? h('button', { type: 'button', class: 'btn', onclick: opts.onBack }, 'Terug naar de les') : null)));
+  }
   Q.run = function (host, m, opts) {
     opts = opts || {};
-    var n = Math.min(opts.n || 8, Q.bank(m).length), items = Q.pick(m, n), idx = 0, score = 0, wrong = [], retry = 0, t0 = Date.now();
+    var n = Math.min(opts.n || 8, Q.bank(m).length), items = Q.pick(m, n), N = items.length, idx = 0, score = 0, wrong = [], retry = 0, t0 = Date.now();
+    if (!N) return allesGoed(host, m, opts);
     var poging = App.Store.nextAttempt('quiz.' + m);
     var hist = [];
     U.clear(host);
@@ -2532,23 +2570,24 @@ tr.grp td { background: #f3f2f1; color: #00263b; font-weight: 700; font-size: 12
       var it = items[idx];
       Q.renderOne(area, it, function (r) {
         if (r.ok) score++; else if (wrong.indexOf(it) < 0) wrong.push(it);
-        App.Store.log({ soort: 'quiz', item: it.id, vraag: Q.plain(it), antwoord: r.antwoord, juist: r.ok, punten: r.ok ? 1 : 0, max: 1, ms: r.ms, poging: poging, extra: 'module ' + m + (retry && idx >= n ? '; herhaling' : '') });
-        if (!r.ok && retry < 2 && items.length < n + 2 && idx < n) { items.push(it); retry++; }
+        App.Store.log({ soort: 'quiz', item: it.id, vraag: Q.plain(it), antwoord: r.antwoord, juist: r.ok, punten: r.ok ? 1 : 0, max: 1, ms: r.ms, poging: poging, extra: 'module ' + m + (retry && idx >= N ? '; herhaling' : '') });
+        if (!r.ok && retry < 2 && items.length < N + 2 && idx < N) { items.push(it); retry++; }
         var b = h('button', { type: 'button', class: 'btn pri qz-next', onclick: function () { idx++; next(); } }, idx + 1 >= items.length ? 'Afronden' : 'Volgende');
         area.appendChild(b); b.focus();
-      });
+      }, { repeat: idx >= N });
     }
     function end() {
-      var total = Math.min(n, items.length), first = items.slice(0, n), okFirst = first.filter(function (x) { return wrong.indexOf(x) < 0; }).length;
+      var first = items.slice(0, N), okFirst = first.filter(function (x) { return wrong.indexOf(x) < 0; }).length, rest = Q.remaining(m);
       bar.firstChild.style.width = '100%'; head.textContent = 'Klaar';
       App.Store.log({ soort: 'ronde', item: m, vraag: 'Module ' + m + ' · ' + (Co.topics[m] || 'Gemengd'), antwoord: okFirst + '/' + first.length, juist: okFirst === first.length, punten: okFirst, max: first.length, ms: Date.now() - t0, poging: poging });
       var pr = App.Store.prog(); (pr.modules[m] = pr.modules[m] || { runs: [] }).runs.push({ t: Date.now(), ok: okFirst, n: first.length, poging: poging }); if (pr.modules[m].runs.length > 60) pr.modules[m].runs.shift(); App.Store.saveProg();
       U.clear(area);
       area.appendChild(h('div', { class: 'qz-end' },
         h('div', { class: 'qz-score' }, okFirst + ' van ' + first.length + ' goed'),
-        h('div', { class: 'qz-sub' }, 'Beheersing van dit thema: ' + Math.round(Q.mastery(m) * 100) + '%'),
-        wrong.length ? h('div', { class: 'qz-rev' }, h('b', null, 'Om te herhalen'), wrong.map(function (it) { return h('div', { class: 'qz-ri' }, h('div', { class: 'qz-rq' }, it.q), h('div', { class: 'qz-ra' }, it.kind === 'type' ? it.ok[0] : it.opts.filter(function (o) { return it.ok.indexOf(o.k) >= 0; }).map(function (o) { return o.t; }).join(' · ')), h('div', { class: 'qz-ru' }, it.uitleg)); })) : h('div', { class: 'qz-sub' }, 'Alles goed in deze ronde.'),
-        h('div', { class: 'qz-act' }, h('button', { type: 'button', class: 'btn pri', onclick: function () { Q.run(host, m, opts); } }, 'Nog een ronde'), opts.onBack ? h('button', { type: 'button', class: 'btn', onclick: opts.onBack }, 'Terug naar de les') : null)));
+        h('div', { class: 'qz-sub' }, (m === '*' ? 'Beheersing over alle thema\'s: ' : 'Beheersing van dit thema: ') + Math.round(Q.mastery(m) * 100) + '%'),
+        h('div', { class: 'qz-sub' }, rest ? 'Nog ' + rest + (rest === 1 ? ' vraag' : ' vragen') + ' te gaan' + (m === '*' ? '.' : ' in dit thema.') + ' Wat je goed had, komt niet terug.' : 'Je hebt alle vragen goed beantwoord.'),
+        wrong.length ? h('div', { class: 'qz-rev' }, h('b', null, 'Om te herhalen'), wrong.map(function (it) { return h('div', { class: 'qz-ri' }, h('div', { class: 'qz-rq' }, it.q), h('div', { class: 'qz-ra' }, it.kind === 'type' ? it.ok[0] : it.opts.filter(function (o) { return it.ok.indexOf(o.k) >= 0; }).map(function (o) { return o.t; }).join(' · ')), h('div', { class: 'qz-ru' }, it.uitleg)); })) : (rest ? h('div', { class: 'qz-sub' }, 'Alles goed in deze ronde.') : null),
+        h('div', { class: 'qz-act' }, h('button', { type: 'button', class: 'btn pri', onclick: function () { if (!rest) Q.reset(m); Q.run(host, m, opts); } }, rest ? 'Nog een ronde' : 'Opnieuw oefenen'), opts.onBack ? h('button', { type: 'button', class: 'btn', onclick: opts.onBack }, 'Terug naar de les') : null)));
       if (opts.onEnd) opts.onEnd({ ok: okFirst, n: first.length });
     }
     next();
@@ -3162,28 +3201,30 @@ tr.grp td { background: #f3f2f1; color: #00263b; font-weight: 700; font-size: 12
     if (!id) {
       host.appendChild(h('div', { class: 'pg' },
         h('h1', { class: 'pg-h' }, 'Leren'),
-        h('p', { class: 'pg-p' }, 'Kies een thema. Elk thema heeft uitleg met een voorbeeld dat je zelf kunt proberen, en oefenvragen. De oefenvragen onthouden wat je nog niet weet en stellen die vaker.'),
+        h('p', { class: 'pg-p' }, 'Kies een thema. Elk thema heeft uitleg met een voorbeeld dat je zelf kunt proberen, en oefenvragen. Een vraag die je goed hebt beantwoord komt niet terug. Wat je nog niet weet, krijg je opnieuw.'),
         h('div', { class: 'mgrid' }, Co.modules.map(function (m) {
           var x = Q.mastery(m.id);
           return h('div', { class: 'mcard' }, h('div', { class: 'mc-i' }, icon(m.icon)), h('div', { class: 'mc-t' }, m.id + ' · ' + m.titel), h('div', { class: 'mc-k' }, m.kort),
             h('div', { class: 'mc-b' }, bar(x), h('span', null, pct(x) + '% beheerst')),
             h('div', { class: 'mc-a' }, h('button', { type: 'button', class: 'btn', onclick: function () { go('#/leren/' + m.id); } }, 'Uitleg'), h('button', { type: 'button', class: 'btn pri', onclick: function () { go('#/leren/' + m.id + '/oefen'); } }, 'Oefenvragen')));
         })),
-        h('div', { class: 'card' }, h('div', { class: 'card-h' }, 'Alles door elkaar'), h('p', { class: 'pg-p' }, 'Twaalf vragen uit alle thema\'s, met nadruk op wat je nog niet goed weet.'), h('div', { id: 'mix' }), h('button', { type: 'button', class: 'btn pri', id: 'mixb', onclick: function () { this.style.display = 'none'; Q.run(U.$('#mix'), '*', { n: 12, onBack: function () { Vw.leren(host); } }); } }, 'Start gemengde ronde'))));
+        h('div', { class: 'card' }, h('div', { class: 'card-h' }, 'Alles door elkaar'), h('p', { class: 'pg-p' }, 'Twaalf vragen uit alle thema\'s die je nog niet goed hebt beantwoord.'), h('div', { id: 'mix' }), h('button', { type: 'button', class: 'btn pri', id: 'mixb', onclick: function () { this.style.display = 'none'; Q.run(U.$('#mix'), '*', { n: 12, onBack: function () { Vw.leren(host); } }); } }, 'Start gemengde ronde'))));
       return;
     }
     var m = null; Co.modules.forEach(function (x) { if (x.id === id) m = x; });
     if (!m) return Vw.leren(host);
     var qh = h('div', { class: 'qz', id: 'qzhost' });
     var run = function () { U.$('#qzb').style.display = 'none'; Q.run(qh, m.id, { n: 8, onBack: function () { go('#/leren/' + m.id); } }); qh.scrollIntoView({ block: 'start' }); };
-    var x = Q.mastery(m.id);
+    var x = Q.mastery(m.id), pgr = Q.progress(m.id);
     host.appendChild(h('div', { class: 'pg' },
       h('a', { class: 'back', href: '#/leren' }, ic('chevLeft', 14), ' Alle thema\'s'),
       h('h1', { class: 'pg-h' }, m.id + ' · ' + m.titel),
       h('p', { class: 'pg-p' }, m.kort),
       h('div', { class: 'mc-b' }, bar(x), h('span', null, pct(x) + '% beheerst')),
+      h('div', { class: 'mut qz-prog' }, pgr.done + ' van ' + pgr.total + ' vragen goed beantwoord. ',
+        (pgr.done > 0 || x > 0) ? h('button', { type: 'button', class: 'btn sm qz-reset', onclick: function () { if (window.confirm('Dit thema opnieuw beginnen? Je voortgang in dit thema wordt gewist. Wat al is vastgelegd voor het onderzoek blijft bewaard.')) { Q.reset(m.id); Vw.leren(host, m.id); } } }, 'Dit thema opnieuw beginnen') : null),
       h('div', { class: 'lesson' }, blocks(m.les)),
-      h('div', { class: 'card' }, h('div', { class: 'card-h' }, 'Oefenvragen'), h('p', { class: 'pg-p' }, '8 vragen. Wat je fout hebt, komt later vaker terug.'), qh, h('button', { type: 'button', class: 'btn pri', id: 'qzb', onclick: run }, 'Start oefenronde')),
+      h('div', { class: 'card' }, h('div', { class: 'card-h' }, 'Oefenvragen'), h('p', { class: 'pg-p' }, '8 vragen per ronde. Wat je goed hebt, komt niet terug. Wat je fout hebt, krijg je opnieuw.'), qh, h('button', { type: 'button', class: 'btn pri', id: 'qzb', onclick: run }, 'Start oefenronde')),
       h('div', { class: 'dm-act' }, h('button', { type: 'button', class: 'btn', onclick: function () { go(MODGO[m.id]); } }, 'Zoek dit in de oefenomgeving'))));
     if (mode === 'oefen') setTimeout(run, 0);
   };
@@ -3233,6 +3274,7 @@ tr.grp td { background: #f3f2f1; color: #00263b; font-weight: 700; font-size: 12
     host.appendChild(h('div', { class: 'pg' },
       h('h1', { class: 'pg-h' }, 'Jouw voortgang'),
       h('p', { class: 'pg-p' }, 'Dit overzicht wordt in deze browser bewaard, per e-mailadres. Je antwoorden en het tijdstip worden ook voor het onderzoek vastgelegd; in het verslag wordt anoniem gerapporteerd.'),
+      h('p', { class: 'pg-p' }, 'Beheersing is het aandeel goed in je laatste 16 antwoorden van een thema. Een vraag die je goed hebt beantwoord komt niet meer terug, tenzij je opnieuw begint.'),
       h('div', { class: 'card' }, h('div', { class: 'card-h' }, 'Thema\'s'),
         h('div', { class: 'mods' }, mods.map(function (m) { var x = Q.mastery(m.id), r = pr.modules[m.id]; return h('div', { class: 'mrow' }, h('span', { class: 'mr-n' }, m.id + ' · ' + m.titel), bar(x), h('span', { class: 'mr-p' }, pct(x) + '%'), h('span', { class: 'mr-r' }, r ? r.runs.length + ' rondes' : 'nog niet geoefend')); }))),
       h('div', { class: 'card' }, h('div', { class: 'card-h' }, 'Opdrachten'),
@@ -3241,7 +3283,7 @@ tr.grp td { background: #f3f2f1; color: #00263b; font-weight: 700; font-size: 12
       h('div', { class: 'card' }, h('div', { class: 'card-h' }, 'Laatste oefenrondes'),
         rounds.length ? h('table', { class: 'tbl' }, h('thead', null, h('tr', null, h('th', null, 'Tijd'), h('th', null, 'Thema'), h('th', null, 'Score'))),
           h('tbody', null, rounds.slice(0, 12).map(function (r) { return h('tr', null, h('td', null, U.nl(r.x.t)), h('td', null, r.m.id === '*' ? 'Gemengd' : r.m.id + ' · ' + r.m.titel), h('td', null, r.x.ok + ' van ' + r.x.n)); }))) : h('div', { class: 'mut pad' }, 'Nog geen rondes gedaan.')),
-      h('div', { class: 'dm-act' }, h('button', { type: 'button', class: 'btn', onclick: function () { if (window.confirm('Je voortgang in deze browser wissen? Wat al is vastgelegd voor het onderzoek blijft bewaard.')) { var p = S.prog(); p.items = {}; p.attempts = {}; p.tasks = {}; p.modules = {}; S.saveProg(); Vw.voortgang(host); } } }, 'Voortgang in deze browser wissen'))));
+      h('div', { class: 'dm-act' }, h('button', { type: 'button', class: 'btn', onclick: function () { if (window.confirm('Je voortgang in deze browser wissen? Wat al is vastgelegd voor het onderzoek blijft bewaard.')) { var p = S.prog(); p.items = {}; p.hist = {}; p.attempts = {}; p.tasks = {}; p.modules = {}; S.saveProg(); Vw.voortgang(host); } } }, 'Voortgang in deze browser wissen'))));
   };
 })();
 
